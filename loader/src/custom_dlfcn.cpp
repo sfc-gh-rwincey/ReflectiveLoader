@@ -30,10 +30,10 @@
 
 #include "mach-o/dyld.h"
 
-#import <mach-o/fat.h>
-#import <mach-o/arch.h>
-#import <mach-o/swap.h>
-#import <mach-o/loader.h>
+// ObjC Runtime integration
+#include "ObjCRuntime.h"
+#include <vector>
+#include <string>
 
 
 
@@ -91,6 +91,117 @@ void* with_limitation(std::string msg) {
 void* with_error(std::string msg) {
   set_dlerror(msg);
   return nullptr;
+}
+
+// ObjectSectionEntry structure to match ObjCEnabledMemoryManager
+struct ObjectSectionEntry {
+    uint8_t *pointer;
+    uintptr_t size;
+    std::string section;
+
+    ObjectSectionEntry(uint8_t *pointer,
+                       uintptr_t size,
+                       const std::string& section)
+                     : pointer(pointer), size(size), section(section) {}
+};
+
+void registerObjC(ImageLoaderMachO* image) {
+    printf("dyld: registerObjC() starting\n");
+    
+    // Create ObjC runtime instance
+    mull::objc::Runtime runtime;
+    
+    // List of ObjC sections we need to process
+    std::vector<ObjectSectionEntry> objcSections;
+    
+    // Define the ObjC sections we need to extract
+    const char* objcSectionNames[] = {
+        "__objc_selrefs",
+        "__objc_classlist", 
+        "__objc_classrefs",
+        "__objc_superrefs",
+        "__objc_catlist"
+    };
+    
+    // Extract ObjC sections from the ImageLoaderMachO
+    for (const char* sectionName : objcSectionNames) {
+        void* sectionStart = nullptr;
+        size_t sectionSize = 0;
+        
+        // Get section content using ImageLoaderMachO's getSectionContent method
+        if (image->getSectionContent("__DATA", sectionName, &sectionStart, &sectionSize)) {
+            printf("dyld: Found ObjC section %s at %p, size: %zu\n", sectionName, sectionStart, sectionSize);
+            
+            ObjectSectionEntry entry(static_cast<uint8_t*>(sectionStart), 
+                                   sectionSize, 
+                                   std::string(sectionName));
+            objcSections.push_back(entry);
+        } else {
+            // Try __DATA_CONST segment as well (used in newer binaries)
+            if (image->getSectionContent("__DATA_CONST", sectionName, &sectionStart, &sectionSize)) {
+                printf("dyld: Found ObjC section %s in __DATA_CONST at %p, size: %zu\n", sectionName, sectionStart, sectionSize);
+                
+                ObjectSectionEntry entry(static_cast<uint8_t*>(sectionStart), 
+                                       sectionSize, 
+                                       std::string(sectionName));
+                objcSections.push_back(entry);
+            }
+        }
+    }
+    
+    if (objcSections.empty()) {
+        printf("dyld: No ObjC sections found in image\n");
+        return;
+    }
+    
+    int numRegisteredClasses = objc_getClassList(NULL, 0);
+    printf("dyld: ObjC classes before registration: %d\n", numRegisteredClasses);
+
+    // Register selectors first
+    for (ObjectSectionEntry &entry : objcSections) {
+        if (entry.section.find("__objc_selrefs") != std::string::npos) {
+            printf("dyld: Registering selectors from %s\n", entry.section.c_str());
+            runtime.registerSelectors(entry.pointer, entry.size);
+        }
+    }
+
+    // Add classes from class list
+    for (ObjectSectionEntry &entry : objcSections) {
+        if (entry.section.find("__objc_classlist") != std::string::npos) {
+            printf("dyld: Adding classes from %s\n", entry.section.c_str());
+            runtime.addClassesFromSection(entry.pointer, entry.size);
+        }
+    }
+
+    // Register all classes
+    printf("dyld: Registering classes\n");
+    runtime.registerClasses();
+
+    // Add class references
+    for (ObjectSectionEntry &entry : objcSections) {
+        if (entry.section.find("__objc_classrefs") != std::string::npos) {
+            printf("dyld: Adding class references from %s\n", entry.section.c_str());
+            runtime.addClassesFromClassRefsSection(entry.pointer, entry.size);
+        }
+    }
+
+    // Add superclass references
+    for (ObjectSectionEntry &entry : objcSections) {
+        if (entry.section.find("__objc_superrefs") != std::string::npos) {
+            printf("dyld: Adding superclass references from %s\n", entry.section.c_str());
+            runtime.addClassesFromSuperclassRefsSection(entry.pointer, entry.size);
+        }
+    }
+
+    // Add categories
+    for (ObjectSectionEntry &entry : objcSections) {
+        if (entry.section.find("__objc_catlist") != std::string::npos) {
+            printf("dyld: Adding categories from %s\n", entry.section.c_str());
+            runtime.addCategoriesFromSection(entry.pointer, entry.size);
+        }
+    }
+
+    printf("dyld: registerObjC() completed\n");
 }
 
 extern "C" char* custom_dlerror(void) {
@@ -173,7 +284,10 @@ extern "C" void* custom_dlopen_from_memory(void* mh, int len) {
     image->link(g_linkContext, forceLazysBound, preflightOnly, neverUnload, loaderRPaths, path);
     
     printf("dyld: 'image->link' completed\n");
-    
+
+    // Register ObjC classes step
+    registerObjC(static_cast<ImageLoaderMachO*>(image));
+
     // Initialization of static objects step
     ImageLoader::InitializerTimingList initializerTimes[1];
     initializerTimes[0].count = 0;
