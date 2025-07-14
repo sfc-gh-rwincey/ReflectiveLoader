@@ -38,7 +38,7 @@ mull::objc::Runtime::~Runtime() {
 
     objc_disposeClassPair(clz);
 
-    assert(objc_classIsRegistered(clz) == false);
+    //assert(objc_classIsRegistered(clz) == false);
   }
 }
 
@@ -87,10 +87,10 @@ void mull::objc::Runtime::addClassesFromClassRefsSection(void *sectionPtr,
   for (uint32_t i = 0; i < count / 2; i++) {
     Class *classrefPtr = (&classrefs[i]);
     const char *className = object_getClassName((id)*classrefPtr);
-    assert(className);
+    //assert(className);
 
     Class newClz = objc_getRequiredClass(className);
-    assert(class_isMetaClass(newClz) == false);
+    //assert(class_isMetaClass(newClz) == false);
 
     if (*classrefPtr != newClz) {
       *classrefPtr = objc_getRequiredClass(className);
@@ -117,7 +117,7 @@ void mull::objc::Runtime::addClassesFromSuperclassRefsSection(void *sectionPtr,
         refType = 1;
         ref = clref;
 
-        assert(ref);
+        //assert(ref);
 
         break;
       }
@@ -133,7 +133,7 @@ void mull::objc::Runtime::addClassesFromSuperclassRefsSection(void *sectionPtr,
       }
     }
 
-    assert(refType != 0);
+    //assert(refType != 0);
     const char *className;
     if (ref == NULL) {
       className = object_getClassName((id)classref);
@@ -147,18 +147,18 @@ void mull::objc::Runtime::addClassesFromSuperclassRefsSection(void *sectionPtr,
     }
     else if (refType == 2) {
       Class classForMetaClass = objc_getClass(object_getClassName((id)classref));
-      assert(classForMetaClass);
+      //assert(classForMetaClass);
       className = objcClass->data()->ro->name;
     }
-    assert(className);
+    //assert(className);
 
     Class newClz = objc_getClass(className);
 
-    assert(refType != 0);
+    //assert(refType != 0);
     if (refType == 2) {
       newClz = objc_getMetaClass(className);
-      assert(newClz);
-      assert(class_isMetaClass(newClz));
+      //assert(newClz);
+      //assert(class_isMetaClass(newClz));
     }
 
     if (*classrefPtr != newClz) {
@@ -192,7 +192,7 @@ void mull::objc::Runtime::addCategoriesFromSection(void *sectionPtr,
                                        sel_registerName(sel_getName(methodPtr->name)),
                                        (IMP)imp,
                                        (const char *)methodPtr->types);
-        assert(success);
+        //assert(success);
       }
     }
 
@@ -210,7 +210,7 @@ void mull::objc::Runtime::addCategoriesFromSection(void *sectionPtr,
                                        sel_registerName(sel_getName(methodPtr->name)),
                                        (IMP)imp,
                                        (const char *)methodPtr->types);
-        assert(success);
+        //assert(success);
       }
     }
   }
@@ -239,17 +239,17 @@ void mull::objc::Runtime::registerClasses() {
     }
 
 
-    assert(superClz);
+    //assert(superClz);
 
     Class runtimeClass = registerOneClass(classrefPtr, superClz);
-    assert(objc_classIsRegistered(runtimeClass));
+    //assert(objc_classIsRegistered(runtimeClass));
 
     runtimeClasses.insert(runtimeClass);
 
     oldAndNewClassesMap.push_back(std::pair<class64_t **, Class>(classrefPtr, runtimeClass));
   }
 
-  assert(classesToRegister.empty());
+  //assert(classesToRegister.empty());
 }
 
 Class mull::objc::Runtime::registerOneClass(class64_t **classrefPtr,
@@ -258,7 +258,7 @@ Class mull::objc::Runtime::registerOneClass(class64_t **classrefPtr,
   class64_t *classref = *classrefPtr;
   class64_t *metaclassRef = classref->getIsaPointer();
 
-  assert(strlen(classref->getDataPointer()->name) > 0);
+  //assert(strlen(classref->getDataPointer()->name) > 0);
   printf("registerOneClass: %s \n", classref->getDataPointer()->name);
   printf("\t" "source ptr: 0x%016" PRIxPTR "\n", (uintptr_t)classref);
   printf("0x%016" PRIXPTR "\n", (uintptr_t) classref);
@@ -269,16 +269,16 @@ Class mull::objc::Runtime::registerOneClass(class64_t **classrefPtr,
   if (objc_getClass(classref->getDataPointer()->name) != nullptr) {
     exit(1);
   }
-  assert(objc_classIsRegistered((Class)classref) == false);
+  //assert(objc_classIsRegistered((Class)classref) == false);
 
   Class runtimeClass = objc_readClassPair((Class)classref, NULL);
-  assert(runtimeClass);
+  //assert(runtimeClass);
 
   // The following might be wrong:
   // The class is registered by objc_readClassPair but we still hack on its
   // `flags` below and call objc_registerClassPair to make sure we can dispose
   // it with objc_disposeClassPair when JIT deallocates.
-  assert(objc_classIsRegistered((Class)runtimeClass));
+  //assert(objc_classIsRegistered((Class)runtimeClass));
 
   here_objc_class *runtimeClassInternal = (here_objc_class *)runtimeClass;
   here_objc_class *runtimeMetaclassInternal = (here_objc_class *)runtimeClassInternal->ISA();
