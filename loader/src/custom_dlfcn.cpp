@@ -373,6 +373,79 @@ namespace isolator
     }
   }
 
+  extern "C" void *custom_dlopen_executable_from_memory(void *mh, int len)
+  {
+    try
+    {
+      const char *path = "in-memory-exec";
+
+      // Load executable image — same pipeline as dylib but MH_EXECUTE is now allowed
+      auto image = ImageLoaderMachO::instantiateFromMemory(path, (macho_header *)mh, len, g_linkContext);
+
+      bool forceLazysBound = true;
+      bool preflightOnly = false;
+      bool neverUnload = false;
+
+      // Link step — resolves imported symbols via flat binding
+      std::vector<const char *> rpaths;
+      ImageLoader::RPathChain loaderRPaths(NULL, &rpaths);
+      image->link(g_linkContext, forceLazysBound, preflightOnly, neverUnload, loaderRPaths, path);
+
+      // Register ObjC classes if present
+      registerObjC(static_cast<ImageLoaderMachO *>(image));
+
+      // Run initializers (__mod_init_func / static constructors)
+      ImageLoader::InitializerTimingList initializerTimes[1];
+      initializerTimes[0].count = 0;
+      image->runInitializers(g_linkContext, initializerTimes[0]);
+
+      return image;
+    }
+    catch (const char *msg)
+    {
+      return with_error("Error during executable load: " + std::string(msg));
+    }
+    catch (...)
+    {
+      return with_error("Error during executable load: unknown reason");
+    }
+  }
+
+  extern "C" void *custom_dlget_entry(void *__handle)
+  {
+    try
+    {
+      clean_error();
+      if (__handle == nullptr)
+      {
+        set_dlerror("custom_dlget_entry: NULL handle");
+        return nullptr;
+      }
+
+      ImageLoaderMachO *image = static_cast<ImageLoaderMachO *>(
+          reinterpret_cast<ImageLoader *>(__handle));
+
+      // Try LC_MAIN first (modern binaries)
+      void *entry = image->getEntryFromLC_MAIN();
+      if (entry != nullptr)
+        return entry;
+
+      // Fall back to LC_UNIXTHREAD (legacy binaries)
+      entry = image->getEntryFromLC_UNIXTHREAD();
+      return entry;
+    }
+    catch (const char *msg)
+    {
+      set_dlerror(std::string("custom_dlget_entry: ") + msg);
+      return nullptr;
+    }
+    catch (...)
+    {
+      set_dlerror("custom_dlget_entry: unknown error");
+      return nullptr;
+    }
+  }
+
   extern "C" int custom_dlclose(void *__handle)
   {
     if (__handle == nullptr)

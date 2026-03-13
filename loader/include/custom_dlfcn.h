@@ -32,6 +32,17 @@ extern void* custom_dlopen(const char* __path, int __mode);
 extern void* custom_dlsym(void* __handle, const char* __symbol);
 extern void* custom_dlopen_from_memory(void* mh, int len);
 
+/* Load a Mach-O executable (MH_EXECUTE) from memory.
+ * Returns an opaque handle, or NULL on error.
+ * The image is loaded, linked, ObjC-registered, and initializers are run.
+ * Use custom_dlget_entry() to retrieve the entry point. */
+extern void* custom_dlopen_executable_from_memory(void* mh, int len);
+
+/* Get the entry point of a loaded executable image.
+ * Tries LC_MAIN first, then falls back to LC_UNIXTHREAD.
+ * Returns function pointer, or NULL on error. */
+extern void* custom_dlget_entry(void* __handle);
+
 #ifdef __cplusplus
 }
 #endif

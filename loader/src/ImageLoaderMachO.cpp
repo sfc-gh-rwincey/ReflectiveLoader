@@ -865,10 +865,7 @@ void ImageLoaderMachO::parseLoadCmds(const LinkContext& context)
 	if ( dyldInfo != NULL )
 		this->setDyldInfo(dyldInfo);
 	if ( chainedFixupsCmd != NULL )
-    {
-        printf("setChainedFixups\n");
-        this->setChainedFixups(chainedFixupsCmd);
-    }
+		this->setChainedFixups(chainedFixupsCmd);
 	if ( exportsTrieCmd != NULL )
 		this->setExportsTrie(exportsTrieCmd);
 
@@ -2528,6 +2525,9 @@ intptr_t ImageLoaderMachO::assignSegmentAddresses(const LinkContext& context, si
 		uintptr_t lowAddr = (unsigned long)(-1);
 		uintptr_t highAddr = 0;
 		for(unsigned int i=0, e=segmentCount(); i < e; ++i) {
+			// Skip __PAGEZERO in address range calculations for executables
+			if ( (strcmp(segName(i), "__PAGEZERO") == 0) && (segFileSize(i) == 0) && (segPreferredLoadAddress(i) == 0) )
+				continue;
 			const uintptr_t segLow = segPreferredLoadAddress(i);
 			const uintptr_t segHigh = dyld_page_round(segLow + segSize(i));
 			if ( segLow < highAddr ) {
@@ -2762,9 +2762,14 @@ void ImageLoaderMachO::mapSegments(const void* memoryImage, uint64_t imageLen, c
 		dyld::log("dyld: Mapping memory %p\n", memoryImage);
 	// map in all segments
 	for(unsigned int i=0, e=segmentCount(); i < e; ++i) {
+		// Skip __PAGEZERO — unmapped guard region with no file content (present in MH_EXECUTE)
+		if ( (strcmp(segName(i), "__PAGEZERO") == 0) && (segFileSize(i) == 0) )
+			continue;
 		vm_address_t loadAddress = segPreferredLoadAddress(i) + slide;
 		vm_address_t srcAddr = (uintptr_t)memoryImage + segFileOffset(i);
 		vm_size_t size = segFileSize(i);
+		if ( size == 0 )
+			continue;
 		kern_return_t r = vm_copy(mach_task_self(), srcAddr, size, loadAddress);
         
                      
@@ -2788,6 +2793,9 @@ void ImageLoaderMachO::mapSegments(const void* memoryImage, uint64_t imageLen, c
 	this->setSlide(slide);
 	// set R/W permissions on all segments at slide location
 	for(unsigned int i=0, e=segmentCount(); i < e; ++i) {
+		// Skip __PAGEZERO — no actual memory mapped for it
+		if ( (strcmp(segName(i), "__PAGEZERO") == 0) && (segFileSize(i) == 0) )
+			continue;
 		segProtect(i, context);
 	}
 }
