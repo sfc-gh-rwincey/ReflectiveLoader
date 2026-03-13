@@ -25,6 +25,8 @@
 #include <custom_dlfcn.h>
 #include <fstream>
 #include <sys/mman.h>
+#include <mach/mach.h>
+#include <libkern/OSCacheControl.h>
 
 #include "ImageLoaderMachO.h"
 
@@ -373,6 +375,186 @@ namespace isolator
     }
   }
 
+  // ============================================================
+  // PAC (Pointer Authentication) instruction stripping for arm64e
+  //
+  // When loading arm64e binaries into an arm64 process, PAC instructions
+  // must be neutralized. We replace:
+  //   - PACIASP/PACIBSP/AUTIASP/AUTIBSP etc. -> NOP
+  //   - RETAA/RETAB -> RET
+  //   - BRAAZ/BRABZ/BLRAAZ/BLRABZ Xn -> BR/BLR Xn
+  //   - BRAA/BRAB/BLRAA/BLRAB Xn,Xm -> BR/BLR Xn
+  //   - PACIA/PACIB/AUTIA/AUTIB/... Xd,Xn -> NOP
+  //   - XPACI/XPACD Xd -> NOP
+  // ============================================================
+
+  #define ARM64_NOP  0xD503201F
+  #define ARM64_RET  0xD65F03C0
+
+  static bool is_arm64e_binary(const struct mach_header *mh)
+  {
+    if (mh->magic != MH_MAGIC_64)
+      return false;
+    // arm64e uses CPU_TYPE_ARM64 with CPU_SUBTYPE_ARM64E
+    return (mh->cputype == CPU_TYPE_ARM64 &&
+            (mh->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E);
+  }
+
+  static unsigned int strip_pac_instructions(uint32_t *code, size_t code_size)
+  {
+    unsigned int count = 0;
+    size_t num_insns = code_size / sizeof(uint32_t);
+
+    for (size_t i = 0; i < num_insns; i++) {
+      uint32_t insn = code[i];
+      uint32_t replacement = 0;
+      bool patch = false;
+
+      // --- Group 1: HINT-space PAC instructions (exact match) ---
+      // These are all in the HINT encoding space (0xD503_2xxx)
+      switch (insn) {
+        case 0xD503233F: // PACIASP
+        case 0xD503237F: // PACIBSP
+        case 0xD50323BF: // AUTIASP
+        case 0xD50323FF: // AUTIBSP
+        case 0xD503231F: // PACIAZ
+        case 0xD503235F: // PACIBZ
+        case 0xD503239F: // AUTIAZ
+        case 0xD50323DF: // AUTIBZ
+        case 0xD503211F: // PACIA1716
+        case 0xD503215F: // PACIB1716
+        case 0xD503219F: // AUTIA1716
+        case 0xD50321DF: // AUTIB1716
+        case 0xD50320FF: // XPACLRI
+          replacement = ARM64_NOP;
+          patch = true;
+          break;
+
+        // --- Group 2: Authenticated returns ---
+        case 0xD65F0BFF: // RETAA
+        case 0xD65F0FFF: // RETAB
+          replacement = ARM64_RET;
+          patch = true;
+          break;
+
+        default:
+          break;
+      }
+
+      if (!patch) {
+        // --- Group 3: Authenticated branches (Z variants, no modifier) ---
+        // BRAAZ Xn:  1101_0110_0001_1111_0000_10nn_nnn1_1111
+        // BRABZ Xn:  1101_0110_0001_1111_0000_11nn_nnn1_1111
+        // BLRAAZ Xn: 1101_0110_0011_1111_0000_10nn_nnn1_1111
+        // BLRABZ Xn: 1101_0110_0011_1111_0000_11nn_nnn1_1111
+        // Mask: preserve bit24=0, ignore bit21(BL), ignore bit10(A/B), require Rm=11111
+        if ((insn & 0xFFBFF81F) == 0xD61F081F) {
+          uint32_t rn = (insn >> 5) & 0x1F;
+          bool is_link = (insn & 0x00200000) != 0; // bit 21 distinguishes BR vs BLR
+          if (is_link)
+            replacement = 0xD63F0000 | (rn << 5); // BLR Xn
+          else
+            replacement = 0xD61F0000 | (rn << 5); // BR Xn
+          patch = true;
+        }
+
+        // --- Group 4: Authenticated branches (with modifier Xm) ---
+        // BRAA Xn,Xm:  1101_0111_0001_1111_0000_10nn_nnnm_mmmm
+        // BRAB Xn,Xm:  1101_0111_0001_1111_0000_11nn_nnnm_mmmm
+        // BLRAA Xn,Xm: 1101_0111_0011_1111_0000_10nn_nnnm_mmmm
+        // BLRAB Xn,Xm: 1101_0111_0011_1111_0000_11nn_nnnm_mmmm
+        // Mask: preserve bit24=1, ignore bit21(BL), ignore bit10(A/B), ignore Rn/Rm
+        else if ((insn & 0xFFBFF800) == 0xD71F0800) {
+          uint32_t rn = (insn >> 5) & 0x1F;
+          bool is_link = (insn & 0x00200000) != 0; // bit 21 distinguishes BR vs BLR
+          if (is_link)
+            replacement = 0xD63F0000 | (rn << 5); // BLR Xn
+          else
+            replacement = 0xD61F0000 | (rn << 5); // BR Xn
+          patch = true;
+        }
+
+        // --- Group 5: Register PAC instructions ---
+        // PACIA/PACIB/PACDA/PACDB Xd,Xn and AUTIA/AUTIB/AUTDA/AUTDB Xd,Xn
+        // All: 1101_1010_1100_0001_00xx_xxnn_nnnd_dddd = 0xDAC10{op}{Rn}{Rd}
+        // op bits [12:10] select the variant
+        else if ((insn & 0xFFFF0000) == 0xDAC10000 && (insn & 0x0000C000) == 0x00000000) {
+          replacement = ARM64_NOP;
+          patch = true;
+        }
+
+        // PACIZA/PACIZB/PACDZA/PACDZB/AUTIZA/AUTIZB/AUTDZA/AUTDZB Xd
+        // All: 1101_1010_1100_0001_001x_xx11_111d_dddd = 0xDAC12{op}E{Rd}
+        else if ((insn & 0xFFFF0000) == 0xDAC10000 && (insn & 0x0000C000) == 0x00004000) {
+          replacement = ARM64_NOP;
+          patch = true;
+        }
+
+        // XPACI Xd: 1101_1010_1100_0001_0100_0011_111d_dddd = 0xDAC143E{Rd}
+        // XPACD Xd: 1101_1010_1100_0001_0100_0111_111d_dddd = 0xDAC147E{Rd}
+        else if ((insn & 0xFFFFFFE0) == 0xDAC143E0 || (insn & 0xFFFFFFE0) == 0xDAC147E0) {
+          replacement = ARM64_NOP;
+          patch = true;
+        }
+      }
+
+      if (patch) {
+        code[i] = replacement;
+        count++;
+      }
+    }
+
+    return count;
+  }
+
+  static void strip_pac_from_image(ImageLoaderMachO *image)
+  {
+    if (!is_arm64e_binary(image->machHeader()))
+      return;
+
+    unsigned int total_patched = 0;
+
+    for (unsigned int seg = 0; seg < image->segmentCount(); seg++) {
+      // Only patch executable segments (__TEXT)
+      if (!image->segExecutable(seg))
+        continue;
+
+      // Skip __PAGEZERO
+      const char *name = image->segName(seg);
+      if (strcmp(name, "__PAGEZERO") == 0)
+        continue;
+
+      uintptr_t seg_addr = image->segActualLoadAddress(seg);
+      uintptr_t seg_size = image->segSize(seg);
+
+      if (seg_addr == 0 || seg_size == 0)
+        continue;
+
+      // Make segment writable for patching (W^X: can't have RWX simultaneously)
+      kern_return_t kr = vm_protect(mach_task_self(), seg_addr, seg_size, false,
+                                    VM_PROT_READ | VM_PROT_WRITE);
+      if (kr != KERN_SUCCESS) {
+        printf("pac_strip: vm_protect RW failed for segment %s (addr=%p, size=0x%lx, kr=%d)\n",
+               name, (void*)seg_addr, seg_size, kr);
+        continue;
+      }
+
+      unsigned int patched = strip_pac_instructions((uint32_t *)seg_addr, seg_size);
+      total_patched += patched;
+
+      // Restore executable protection (R-X)
+      vm_protect(mach_task_self(), seg_addr, seg_size, false,
+                 VM_PROT_READ | VM_PROT_EXECUTE);
+
+      // Flush instruction cache after patching code
+      sys_icache_invalidate((void*)seg_addr, seg_size);
+    }
+
+    if (total_patched > 0) {
+      printf("pac_strip: patched %u PAC instructions in arm64e binary\n", total_patched);
+    }
+  }
+
   extern "C" void *custom_dlopen_executable_from_memory(void *mh, int len)
   {
     try
@@ -381,6 +563,9 @@ namespace isolator
 
       // Load executable image — same pipeline as dylib but MH_EXECUTE is now allowed
       auto image = ImageLoaderMachO::instantiateFromMemory(path, (macho_header *)mh, len, g_linkContext);
+
+      // Strip PAC instructions from arm64e binaries before linking/execution
+      strip_pac_from_image(static_cast<ImageLoaderMachO *>(image));
 
       bool forceLazysBound = true;
       bool preflightOnly = false;

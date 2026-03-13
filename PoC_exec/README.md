@@ -76,10 +76,23 @@ This means you can load arbitrary arm64 binaries from disk without recompiling t
 
 ## Known Limitations
 
-1. **arm64e system binaries** (`/usr/bin/whoami`, `/bin/ls`, etc.) will crash with SIGBUS. Apple system binaries are compiled for arm64e with pointer authentication (PAC). The authenticated branch instructions (`braa`/`blraa`) expect PAC-signed pointers which our loader cannot provide. This is a hardware-level limitation.
+1. **Binaries with private library dependencies** (e.g., cmake with `@rpath` libraries) may fail if their dependent libraries aren't already loaded in the host process or discoverable via standard library paths.
 
-2. **Binaries with private library dependencies** (e.g., cmake with `@rpath` libraries) may fail if their dependent libraries aren't already loaded in the host process or discoverable via standard library paths.
+2. PIE executables (default on modern macOS) are fully supported — the loader applies ASLR slide.
 
-3. PIE executables (default on modern macOS) are fully supported — the loader applies ASLR slide.
+3. The entitlements file grants `allow-unsigned-executable-memory` and `disable-executable-page-protection`, required for mapping and executing unsigned code in memory.
 
-4. The entitlements file grants `allow-unsigned-executable-memory` and `disable-executable-page-protection`, required for mapping and executing unsigned code in memory.
+## arm64e / PAC Support
+
+Apple system binaries are compiled for arm64e with Pointer Authentication Code (PAC) instructions. The loader automatically detects arm64e binaries and strips PAC instructions before execution:
+
+- **PACIBSP/AUTIBSP/PACIAZ/etc.** → NOP
+- **RETAA/RETAB** → RET
+- **BRAAZ/BLRAAZ** (zero-modifier variants) → BR/BLR
+- **BRAA/BLRAA** (register-modifier variants, used in `__auth_stubs`) → BR/BLR
+- **PACIA/AUTIA/etc.** (register PAC ops) → NOP
+- **XPACI/XPACD** → NOP
+
+Authenticated chained fixup entries (`DYLD_CHAINED_PTR_ARM64E_USERLAND24`) store unsigned pointers, consistent with the PAC-stripped code that no longer expects signed pointers.
+
+Tested with system binaries: `whoami`, `id`, `ls`, `ps`, `uname`, `hostname`, `echo`.

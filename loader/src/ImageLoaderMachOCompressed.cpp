@@ -1221,7 +1221,7 @@ void ImageLoaderMachOCompressed::doApplyChainedFixupsManual(const LinkContext& c
 						loc += next * 4;
 						break;
 					}
-					case DYLD_CHAINED_PTR_ARM64E:
+						case DYLD_CHAINED_PTR_ARM64E:
 					case DYLD_CHAINED_PTR_ARM64E_USERLAND:
 					case DYLD_CHAINED_PTR_ARM64E_USERLAND24: {
 						// ARM64E family: stride 8
@@ -1273,8 +1273,8 @@ void ImageLoaderMachOCompressed::doApplyChainedFixupsManual(const LinkContext& c
 								}
 							}
 						}
-						// ARM64E next field: bits 52-62 (11 bits)
-						next = (raw >> 52) & 0x7FF;
+						// ARM64E next field: bits 51-61 (11 bits), stride 8
+						next = (raw >> 51) & 0x7FF;
 						done = (next == 0);
 						loc += next * 8; // stride 8
 						break;
