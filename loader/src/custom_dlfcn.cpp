@@ -120,7 +120,6 @@ namespace isolator
 
   void registerObjC(ImageLoaderMachO *image)
   {
-    printf("dyld: registerObjC() starting\n");
 
     // Create ObjC runtime instance
     mull::objc::Runtime runtime;
@@ -169,7 +168,6 @@ namespace isolator
 
     if (objcSections.empty())
     {
-      printf("dyld: No ObjC sections found in image\n");
       return;
     }
 
@@ -197,7 +195,6 @@ namespace isolator
     }
 
     // Register all classes
-    printf("dyld: Registering classes\n");
     runtime.registerClasses();
 
     // Add class references
@@ -230,7 +227,6 @@ namespace isolator
       }
     }
 
-    printf("dyld: registerObjC() completed\n");
   }
 
   extern "C" char *custom_dlerror(void)
@@ -287,14 +283,10 @@ namespace isolator
     }
     catch (const char *msg)
     {
-      printf("custom_dlopen: error %s\n", msg);
-
       return with_error("Error happens during dlopen execution. " + std::string(msg));
     }
     catch (...)
     {
-      printf("custom_dlopen: error ??\n");
-
       return with_error("Error happens during dlopen execution. Unknown reason...");
     }
   }
@@ -308,7 +300,7 @@ namespace isolator
       // Load image step
       auto image = ImageLoaderMachO::instantiateFromMemory(path, (macho_header *)mh, len, g_linkContext);
 
-      printf("dyld: 'ImageLoaderMachO::instantiateFromMemory' completed (image addr: %p)\n", image);
+      // printf("dyld: 'ImageLoaderMachO::instantiateFromMemory' completed (image addr: %p)\n", image);
 
       bool forceLazysBound = true;
       bool preflightOnly = false;
@@ -319,7 +311,7 @@ namespace isolator
       ImageLoader::RPathChain loaderRPaths(NULL, &rpaths);
       image->link(g_linkContext, forceLazysBound, preflightOnly, neverUnload, loaderRPaths, path);
 
-      printf("dyld: 'image->link' completed\n");
+      // printf("dyld: 'image->link' completed\n");
 
       // Register ObjC classes step
       registerObjC(static_cast<ImageLoaderMachO *>(image));
@@ -329,19 +321,19 @@ namespace isolator
       initializerTimes[0].count = 0;
       image->runInitializers(g_linkContext, initializerTimes[0]);
 
-      printf("dyld: 'image->runInitializers' completed\n");
+      // printf("dyld: 'image->runInitializers' completed\n");
 
       return image;
     }
     catch (const char *msg)
     {
-      printf("custom_dlopen_from_memory: error %s\n", msg);
+      // printf("custom_dlopen_from_memory: error %s\n", msg);
 
       return with_error("Error happens during custom_dlopen_from_memory execution. " + std::string(msg));
     }
     catch (...)
     {
-      printf("custom_dlopen_from_memory: error ??\n");
+      // printf("custom_dlopen_from_memory: error ??\n");
 
       return with_error("Error happens during custom_dlopen_from_memory execution. Unknown reason...");
     }
@@ -534,8 +526,6 @@ namespace isolator
       kern_return_t kr = vm_protect(mach_task_self(), seg_addr, seg_size, false,
                                     VM_PROT_READ | VM_PROT_WRITE);
       if (kr != KERN_SUCCESS) {
-        printf("pac_strip: vm_protect RW failed for segment %s (addr=%p, size=0x%lx, kr=%d)\n",
-               name, (void*)seg_addr, seg_size, kr);
         continue;
       }
 
@@ -551,7 +541,7 @@ namespace isolator
     }
 
     if (total_patched > 0) {
-      printf("pac_strip: patched %u PAC instructions in arm64e binary\n", total_patched);
+      // Debug: printf("pac_strip: patched %u PAC instructions in arm64e binary\n", total_patched);
     }
   }
 
