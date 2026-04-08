@@ -150,6 +150,8 @@ private:
 	void								registerEncryption(const struct encryption_info_command* encryptCmd, const LinkContext& context);
 #if !UNSIGN_TOLERANT
 	void								doApplyFixups(const LinkContext& context, const dyld_chained_fixups_header* fixupsHeader);
+#else
+	void								doApplyChainedFixupsManual(const LinkContext& context);
 #endif
 	const struct dyld_info_command*			fDyldInfo;
 	const struct linkedit_data_command*		fChainedFixups;

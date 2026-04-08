@@ -241,11 +241,7 @@ ImageLoaderMachOCompressed* ImageLoaderMachOCompressed::instantiateFromMemory(co
     
 	ImageLoaderMachOCompressed* image = ImageLoaderMachOCompressed::instantiateStart(mh, moduleName, segCount, libCount);
 	try {
-		// map segments 
-		if ( mh->filetype == MH_EXECUTE ) 
-			throw "can't load another MH_EXECUTE";
-		
-		// vmcopy segments
+		// vmcopy segments (MH_EXECUTE allowed for in-memory exec loading)
         //printf("invoking 'image->mapSegments' \n");
 		image->mapSegments((const void*)mh, len, context);
 
@@ -939,8 +935,7 @@ void ImageLoaderMachOCompressed::doBind(const LinkContext& context, bool forceLa
 			const dyld_chained_fixups_header* fixupsHeader = (dyld_chained_fixups_header*)(fLinkEditBase + fChainedFixups->dataoff);
 			doApplyFixups(context, fixupsHeader);
 #else
-            printf("fChainedFixups");
-			dyld::throwf("Unimplemented");
+			doApplyChainedFixupsManual(context);
 #endif
 		}
 		else if ( fDyldInfo != nullptr ) {
@@ -1069,6 +1064,227 @@ void ImageLoaderMachOCompressed::doApplyFixups(const LinkContext& context, const
 	ml->fixupAllChainedFixups(diag, starts, fSlide, targetAddrs, logFixups);
 	if ( diag.hasError() )
 		throw strdup(diag.errorMessage());
+}
+#else
+// ============================================================
+// Manual chained fixups implementation for UNSIGN_TOLERANT mode
+// Handles DYLD_CHAINED_PTR_64_OFFSET (format 6) and
+// DYLD_CHAINED_PTR_ARM64E / ARM64E_USERLAND / ARM64E_USERLAND24 (formats 1,9,12)
+// ============================================================
+#include <mach-o/fixup-chains.h>
+#include <dlfcn.h>
+#include <vector>
+
+void ImageLoaderMachOCompressed::doApplyChainedFixupsManual(const LinkContext& context)
+{
+	if ( fChainedFixups == NULL )
+		return;
+
+	const uint8_t* fixupBase = fLinkEditBase + fChainedFixups->dataoff;
+	const dyld_chained_fixups_header* header = (const dyld_chained_fixups_header*)fixupBase;
+
+	if ( header->fixups_version != 0 )
+		dyld::throwf("unsupported chained fixups version %d", header->fixups_version);
+
+	// ---- 1) Build import target table ----
+	const uint8_t* importsBase = fixupBase + header->imports_offset;
+	const char* symbolStrings = (const char*)(fixupBase + header->symbols_offset);
+	uint32_t importsCount = header->imports_count;
+
+	std::vector<uintptr_t> targets;
+	targets.reserve(importsCount);
+
+	for ( uint32_t i = 0; i < importsCount; i++ ) {
+		const char* symbolName = NULL;
+		int libOrdinal = 0;
+		bool weakImport = false;
+		int64_t addend = 0;
+
+		switch ( header->imports_format ) {
+			case DYLD_CHAINED_IMPORT: {
+				const dyld_chained_import* imp = &((const dyld_chained_import*)importsBase)[i];
+				symbolName = symbolStrings + imp->name_offset;
+				libOrdinal = (int8_t)imp->lib_ordinal;
+				weakImport = imp->weak_import;
+				break;
+			}
+			case DYLD_CHAINED_IMPORT_ADDEND: {
+				const dyld_chained_import_addend* imp = &((const dyld_chained_import_addend*)importsBase)[i];
+				symbolName = symbolStrings + imp->name_offset;
+				libOrdinal = (int8_t)imp->lib_ordinal;
+				weakImport = imp->weak_import;
+				addend = imp->addend;
+				break;
+			}
+			case DYLD_CHAINED_IMPORT_ADDEND64: {
+				const dyld_chained_import_addend64* imp = &((const dyld_chained_import_addend64*)importsBase)[i];
+				symbolName = symbolStrings + imp->name_offset;
+				libOrdinal = (int16_t)imp->lib_ordinal;
+				weakImport = imp->weak_import;
+				addend = imp->addend;
+				break;
+			}
+			default:
+				dyld::throwf("unsupported chained imports format %d", header->imports_format);
+		}
+
+		// Resolve using the loader's full resolution path (handles library ordinals,
+		// two-level namespaces, dependent images, weak imports, etc.)
+		uint8_t symbolFlags = weakImport ? BIND_SYMBOL_FLAGS_WEAK_IMPORT : 0;
+		const ImageLoader* targetImage = NULL;
+		uintptr_t symbolAddress = 0;
+		try {
+			symbolAddress = this->resolve(context, symbolName, symbolFlags, libOrdinal, &targetImage, NULL, true);
+		}
+		catch (const char* msg) {
+			if ( weakImport ) {
+				symbolAddress = 0;
+			} else {
+				throw;
+			}
+		}
+		targets.push_back(symbolAddress + addend);
+	}
+
+	// ---- 2) Walk fixup chains ----
+	const dyld_chained_starts_in_image* starts =
+		(const dyld_chained_starts_in_image*)(fixupBase + header->starts_offset);
+
+	for ( uint32_t segIdx = 0; segIdx < starts->seg_count; segIdx++ ) {
+		if ( starts->seg_info_offset[segIdx] == 0 )
+			continue;
+
+		const dyld_chained_starts_in_segment* segStarts =
+			(const dyld_chained_starts_in_segment*)((const uint8_t*)starts + starts->seg_info_offset[segIdx]);
+
+		uint16_t ptrFmt = segStarts->pointer_format;
+		uint64_t segOffset = segStarts->segment_offset;
+
+		for ( uint16_t pageIdx = 0; pageIdx < segStarts->page_count; pageIdx++ ) {
+			uint16_t pageStart = segStarts->page_start[pageIdx];
+			if ( pageStart == DYLD_CHAINED_PTR_START_NONE )
+				continue;
+
+			// Multi-start pages (rare, 32-bit only) — skip for now
+			if ( pageStart & DYLD_CHAINED_PTR_START_MULTI )
+				continue;
+
+			uintptr_t pageBase = (uintptr_t)fMachOData + segOffset + (pageIdx * segStarts->page_size);
+			uintptr_t loc = pageBase + pageStart;
+
+			// Walk the chain for this page
+			bool done = false;
+			while ( !done ) {
+				uint64_t raw = *(uint64_t*)loc;
+				uint32_t next = 0;
+
+				switch ( ptrFmt ) {
+					case DYLD_CHAINED_PTR_64_OFFSET: {
+						// format 6: stride 4, 64-bit
+						struct dyld_chained_ptr_64_rebase* rebase = (struct dyld_chained_ptr_64_rebase*)&raw;
+						if ( rebase->bind ) {
+							// It's a bind
+							struct { uint64_t ordinal:24, addend:8, reserved:19, next:12, bind:1; } *bind =
+								(decltype(bind))&raw;
+							uint32_t ordinal = bind->ordinal;
+							if ( ordinal < targets.size() ) {
+								*(uintptr_t*)loc = targets[ordinal];
+							}
+							next = bind->next;
+						} else {
+							// It's a rebase
+							uint64_t target = rebase->target | ((uint64_t)rebase->high8 << 56);
+							*(uintptr_t*)loc = (uintptr_t)fMachOData + target;
+							next = rebase->next;
+						}
+						done = (next == 0);
+						loc += next * 4;
+						break;
+					}
+					case DYLD_CHAINED_PTR_64: {
+						// format 2: stride 4, 64-bit, target is vmaddr
+						struct dyld_chained_ptr_64_rebase* rebase = (struct dyld_chained_ptr_64_rebase*)&raw;
+						if ( rebase->bind ) {
+							struct { uint64_t ordinal:24, addend:8, reserved:19, next:12, bind:1; } *bind =
+								(decltype(bind))&raw;
+							uint32_t ordinal = bind->ordinal;
+							if ( ordinal < targets.size() ) {
+								*(uintptr_t*)loc = targets[ordinal];
+							}
+							next = bind->next;
+						} else {
+							uint64_t target = rebase->target | ((uint64_t)rebase->high8 << 56);
+							*(uintptr_t*)loc = target + fSlide;
+							next = rebase->next;
+						}
+						done = (next == 0);
+						loc += next * 4;
+						break;
+					}
+						case DYLD_CHAINED_PTR_ARM64E:
+					case DYLD_CHAINED_PTR_ARM64E_USERLAND:
+					case DYLD_CHAINED_PTR_ARM64E_USERLAND24: {
+						// ARM64E family: stride 8
+						bool isBind = (raw >> 62) & 1;
+						bool isAuth = (raw >> 63) & 1;
+
+						if ( isBind ) {
+							uint32_t ordinal;
+							if ( ptrFmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24 ) {
+								ordinal = raw & 0xFFFFFF; // 24-bit ordinal
+							} else {
+								ordinal = raw & 0xFFFF; // 16-bit ordinal
+							}
+							if ( ordinal < targets.size() ) {
+								if ( isAuth ) {
+									// Authenticated bind — just store raw pointer (no PAC signing in userland loader)
+									*(uintptr_t*)loc = targets[ordinal];
+								} else {
+									int64_t addend = 0;
+									if ( ptrFmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24 ) {
+										// bits 24-31 = zero, 32-50 = addend (19 bits, signed)
+										addend = ((int64_t)(raw << 13)) >> 45;
+									} else {
+										// bits 16-31 = zero, 32-50 = addend (19 bits, signed)
+										addend = ((int64_t)(raw << 13)) >> 45;
+									}
+									*(uintptr_t*)loc = targets[ordinal] + addend;
+								}
+							}
+						} else {
+							// Rebase
+							if ( isAuth ) {
+								// Authenticated rebase: target is 32-bit runtime offset
+								uint64_t target = raw & 0xFFFFFFFF;
+								*(uintptr_t*)loc = (uintptr_t)fMachOData + target;
+							} else {
+								if ( ptrFmt == DYLD_CHAINED_PTR_ARM64E ) {
+									// target is vmaddr: high8(bits 36-43) | target(bits 0-42)
+									uint64_t target = raw & 0x7FFFFFFFFFF;
+									uint64_t high8 = (raw >> 36) & 0xFF;
+									target |= (high8 << 56);
+									*(uintptr_t*)loc = target + fSlide;
+								} else {
+									// USERLAND/USERLAND24: target is runtimeOffset
+									uint64_t target = raw & 0x7FFFFFFFFFF;
+									uint64_t high8 = (raw >> 36) & 0xFF;
+									target |= (high8 << 56);
+									*(uintptr_t*)loc = (uintptr_t)fMachOData + target;
+								}
+							}
+						}
+						// ARM64E next field: bits 51-61 (11 bits), stride 8
+						next = (raw >> 51) & 0x7FF;
+						done = (next == 0);
+						loc += next * 8; // stride 8
+						break;
+					}
+					default:
+						dyld::throwf("unsupported chained fixups pointer format %d", ptrFmt);
+				}
+			}
+		}
+	}
 }
 #endif
 
@@ -1200,7 +1416,7 @@ bool ImageLoaderMachOCompressed::usesChainedFixups() const
 #if !UNSIGN_TOLERANT
 	return ((dyld3::MachOLoaded*)machHeader())->hasChainedFixups();
 #else
-	return false;
+	return (fChainedFixups != NULL);
 #endif
 }
 
